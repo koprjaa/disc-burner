@@ -1,0 +1,12 @@
+[package]
+name = "disc-burn"
+license = "AGPL-3.0-or-later"
+description = "ba: vypalování a ověření BD-R/DVD přes xorriso"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[[bin]]
+name = "ba"
+path = "src/main.rs"
