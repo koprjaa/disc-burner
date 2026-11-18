@@ -66,9 +66,22 @@ fn s(x: &str) -> String {
     x.to_string()
 }
 
-/// Rychlost jako násobek: na BD xorriso bere "4bd", na DVD "4dvd"; holé číslo by bylo kB/s.
+/// Holé číslo bere xorriso jako násobek jednotky vloženého média (BD i DVD), proto beze změny.
+/// Dřív se přidávalo „bd" i u DVD: --speed 2 na DVD-R dalo ~6,5× (revize 18. 11., ověřeno na man xorriso).
 fn speed_arg(speed: &str) -> String {
-    if speed.chars().all(|c| c.is_ascii_digit()) { format!("{speed}bd") } else { speed.into() }
+    speed.into()
+}
+
+/// ISO 9660 volid má limit 32 BAJTŮ; velká písmena až před ořezem (ß → SS prodlouží řetězec).
+fn volid(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_uppercase().chars() {
+        if out.len() + c.len_utf8() > 32 {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn targets(paths: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -79,7 +92,15 @@ fn targets(paths: &[String]) -> Result<Vec<(String, String)>, String> {
             let name = src.file_name().ok_or(format!("{p}: bez jména"))?.to_string_lossy().into_owned();
             Ok((src.to_string_lossy().into_owned(), format!("/{name}")))
         })
-        .collect()
+        .collect::<Result<Vec<_>, String>>()
+        .and_then(|t| {
+            // dva zdroje se stejným jménem by se na disku slily; BD-R je jednorázové, proto odmítnout předem
+            let mut videno = std::collections::BTreeSet::new();
+            match t.iter().find(|(_, d)| !videno.insert(d.clone())) {
+                Some((_, d)) => Err(format!("dva zdroje se stejným cílem {d}: přejmenuj jeden z nich")),
+                None => Ok(t),
+            }
+        })
 }
 
 fn compare_args(t: &[(String, String)]) -> Vec<String> {
@@ -91,9 +112,7 @@ fn burn_data(o: &Opts, dev: &str) -> Result<(), String> {
         return Err("chybí co vypálit".into());
     }
     let t = targets(&o.args)?;
-    let label = o.label.clone().unwrap_or_else(|| {
-        t[0].1.trim_start_matches('/').chars().take(32).collect::<String>().to_uppercase()
-    });
+    let label = volid(o.label.as_deref().unwrap_or_else(|| t[0].1.trim_start_matches('/')));
     let mut a = vec![s("-outdev"), s(dev)];
     if !dev.starts_with("stdio:") {
         a.extend([s("-speed"), speed_arg(&o.speed)]);
@@ -126,6 +145,10 @@ fn verify_tree(dev: &str, t: &[(String, String)]) -> Result<(), String> {
         return Err(format!("xorriso skončil s {}", out.status));
     }
     let real = real_diffs(&text);
+    // fail closed: „Differences detected" bez jediného rozpoznaného řádku = neznámý formát výpisu, ne úspěch
+    if text.contains("Differences detected") && tagged(&text) == 0 {
+        return Err("xorriso hlásí rozdíly, ale výpis nejde rozpoznat: nepovažuji za ověřené".into());
+    }
     if real > 0 {
         return Err(format!("OBSAH DISKU SE LIŠÍ OD ZDROJE, {real} rozdílů (viz výpis výše)"));
     }
@@ -139,14 +162,32 @@ fn verify_tree(dev: &str, t: &[(String, String)]) -> Result<(), String> {
 /// Rozdílový řádek: "<typ> '<cesta>' (DISK) : <co> : …". ctime/atime se při kopírování a přejmenování mění samy, obsah ne.
 fn real_diffs(text: &str) -> usize {
     text.lines()
-        .filter(|l| l.contains("(DISK) : ") || l.contains("(ISO) : "))
-        .filter(|l| !l.contains(" : st_ctime ") && !l.contains(" : st_atime "))
+        .filter_map(|l| l.split_once("(DISK) : ").or_else(|| l.split_once("(ISO) : ")).map(|(_, co)| co))
+        .filter(|co| !co.starts_with("st_ctime") && !co.starts_with("st_atime")) // jen pole za tagem, ne cesta
         .count()
+}
+
+fn tagged(text: &str) -> usize {
+    text.lines().filter(|l| l.contains("(DISK) : ") || l.contains("(ISO) : ")).count()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::real_diffs;
+    use super::{real_diffs, tagged, volid};
+
+    #[test]
+    fn volid_32_bajtu_a_velka_pismena() {
+        let v = volid("žluťoučký_kůň_úpěl_ďábelské_ódy_x");
+        assert!(v.len() <= 32 && v.starts_with("ŽLUŤOUČKÝ"));
+        assert!(volid("straße").len() <= 32);
+        assert_eq!(tagged("Differences detected."), 0);
+    }
+
+    #[test]
+    fn ctime_v_ceste_neni_filtr() {
+        let l = "- '/a/st_ctime /x' (DISK) : CONTENT  :  differs\nDifferences detected.";
+        assert_eq!(real_diffs(l), 1);
+    }
 
     #[test]
     fn ctime_neni_chyba_obsah_ano() {
