@@ -144,18 +144,30 @@ fn verify_tree(dev: &str, t: &[(String, String)]) -> Result<(), String> {
     if !out.status.success() {
         return Err(format!("xorriso skončil s {}", out.status));
     }
-    let real = real_diffs(&text);
+    posudek(&text, t.len())?;
+    eprintln!("OVĚŘENO: obsah disku sedí se zdrojem");
+    Ok(())
+}
+
+/// Rozhodne z výpisu xorrisa, jestli je disk ověřený. `zdroju` = počet -compare_r v jednom běhu.
+fn posudek(text: &str, zdroju: usize) -> Result<(), String> {
+    let real = real_diffs(text);
     // fail closed: „Differences detected" bez jediného rozpoznaného řádku = neznámý formát výpisu, ne úspěch
-    if text.contains("Differences detected") && tagged(&text) == 0 {
+    if text.contains("Differences detected") && tagged(text) == 0 {
         return Err("xorriso hlásí rozdíly, ale výpis nejde rozpoznat: nepovažuji za ověřené".into());
     }
     if real > 0 {
         return Err(format!("OBSAH DISKU SE LIŠÍ OD ZDROJE, {real} rozdílů (viz výpis výše)"));
     }
-    if !text.contains("match as far as expectable") && !text.contains("Differences detected") {
-        return Err("xorriso porovnání nepotvrdil, výsledek neznámý".into());
+    // každé -compare_r končí jedním souhrnným řádkem (xorriso opts_a_c.c); „match" u jednoho zdroje
+    // nesmí zakrýt „Comparison failed due to error." u jiného
+    let souhrnu = text
+        .lines()
+        .filter(|l| l.contains("match as far as expectable") || l.contains("Differences detected"))
+        .count();
+    if souhrnu != zdroju {
+        return Err(format!("xorriso potvrdil porovnání jen u {souhrnu} z {zdroju} zdrojů, výsledek neznámý"));
     }
-    eprintln!("OVĚŘENO: obsah disku sedí se zdrojem");
     Ok(())
 }
 
@@ -173,7 +185,33 @@ fn tagged(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{real_diffs, tagged, volid};
+    use super::{posudek, real_diffs, tagged, volid};
+
+    const SHODA: &str = "Both file objects match as far as expectable.";
+
+    #[test]
+    fn posudek_vsechny_zdroje_sedi() {
+        assert!(posudek(SHODA, 1).is_ok());
+        assert!(posudek(&format!("{SHODA}\n{SHODA}\n"), 2).is_ok());
+        // jen ctime rozdíl = pořád ověřeno
+        let ctime = "d '/a' (DISK) : st_ctime :  Nov  4 11:21  <>  Nov  4 11:20\nDifferences detected.";
+        assert!(posudek(&format!("{SHODA}\n{ctime}"), 2).is_ok());
+    }
+
+    #[test]
+    fn posudek_selhane_porovnani_u_jednoho_zdroje_neni_overeni() {
+        let text = format!("{SHODA}\nComparison failed due to error.\n");
+        assert!(posudek(&text, 2).is_err());
+        assert!(posudek(SHODA, 2).is_err(), "chybí souhrn druhého zdroje");
+        assert!(posudek("", 1).is_err());
+    }
+
+    #[test]
+    fn posudek_obsah_lisi_nebo_neznamy_vypis() {
+        let obsah = "- '/a.7z' (DISK) : CONTENT  :  differs by at least 1 bytes\nDifferences detected.";
+        assert!(posudek(obsah, 1).is_err());
+        assert!(posudek("Differences detected.", 1).is_err());
+    }
 
     #[test]
     fn volid_32_bajtu_a_velka_pismena() {
