@@ -185,7 +185,21 @@ fn tagged(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{posudek, real_diffs, tagged, volid};
+    use super::{Opts, posudek, real_diffs, run, tagged, volid};
+
+    #[test]
+    fn unpack_neprepise_plnou_slozku_ani_soubor() {
+        let cil = std::env::temp_dir().join(format!("ba-test-unpack-{}", std::process::id()));
+        std::fs::create_dir_all(&cil).unwrap();
+        std::fs::write(cil.join("dulezite.txt"), "nepřepsat").unwrap();
+        let o = |dest: String| Opts { dev: "/dev/null".into(), speed: "4".into(), label: None, out: None, args: vec!["x.iso".into(), dest] };
+        let plna = run("unpack", &o(cil.display().to_string())).unwrap_err();
+        assert!(plna.contains("nepřepisuju"), "{plna}");
+        let soubor = run("unpack", &o(cil.join("dulezite.txt").display().to_string())).unwrap_err();
+        assert!(soubor.contains("nepřepisuju"), "{soubor}");
+        assert_eq!(std::fs::read_to_string(cil.join("dulezite.txt")).unwrap(), "nepřepsat");
+        std::fs::remove_dir_all(&cil).unwrap();
+    }
 
     const SHODA: &str = "Both file objects match as far as expectable.";
 
@@ -298,6 +312,10 @@ fn run(cmd: &str, o: &Opts) -> Result<(), String> {
         }
         "unpack" => {
             let [img, dest] = o.args.as_slice() else { return Err("ba unpack <obraz.iso> <cil>".into()) };
+            // xorriso při rozbalení přepíše existující soubory (výchozí -overwrite nondir), proto jen do prázdné/nové složky
+            if Path::new(dest).exists() && std::fs::read_dir(dest).map_or(true, |mut d| d.next().is_some()) {
+                return Err(format!("{dest} už existuje a není prázdná složka, nepřepisuju"));
+            }
             xorriso(&[s("-osirrox"), s("on"), s("-indev"), img.clone(), s("-extract"), s("/"), dest.clone()])
         }
         "erase" => xorriso(&[s("-outdev"), s(dev), s("-blank"), s("as_needed")]),
