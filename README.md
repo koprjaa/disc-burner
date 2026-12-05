@@ -26,6 +26,12 @@ ba iso image.iso
 ba verify backup.7z
 ```
 
+A good burn ends with `VERIFIED: disc contents match the source`. If anything differs, `ba` prints the differing files and exits with code 1:
+
+```
+ERROR: DISC CONTENTS DIFFER FROM THE SOURCE, 2 differences (see output above)
+```
+
 `ba --help` lists all commands. The drive defaults to `/dev/sr0`; change it with `--dev` or `BA_DEV`. Pass `--dev stdio:/path/test.iso` to try it without a disc.
 
 ## License
