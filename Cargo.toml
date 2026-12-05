@@ -1,7 +1,9 @@
 [package]
 name = "disc-burn"
+authors = ["Jan Alexandr Kopřiva"]
 license = "AGPL-3.0-or-later"
-description = "ba: vypalování a ověření BD-R/DVD přes xorriso"
+description = "Burns BD-R and DVD discs on Linux and verifies every burn."
+repository = "https://github.com/koprjaa/disc-burn"
 version = "0.1.0"
 edition = "2024"
 
