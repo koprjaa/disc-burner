@@ -1,9 +1,20 @@
 // Project: disc-burner
 // File: src/main.rs
-// Description: Burns BD-R/DVD discs on Linux with xorriso and verifies every burn by reading it back.
+// Description: Burns BD-R/DVD discs on Linux with xorriso and verifies every burn; prepares encrypted archive discs.
 // Author: Jan Alexandr Kopřiva
 // License: AGPL-3.0-or-later
 
+mod encrypt;
+mod label;
+mod manifest;
+mod media;
+mod pack;
+mod par2;
+mod print;
+mod prune;
+
+use manifest::Work;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -20,7 +31,21 @@ const HELP: &str = "ba: burn discs with xorriso and verify them
   ba unpack <image.iso> <dest>     extract an image
   ba erase                         blank a rewritable (RW) disc
 
-Options: --dev /dev/sr0 (or BA_DEV), --speed 4 (multiplier, default 4)
+Encrypted archive discs (state in --work, default ./ba-work):
+  ba pack <folder>... --root R [--cap 20G] [--exclude-file F] [--append]
+                                   split folders onto discs, write MANIFEST.json/.md
+  ba encrypt [--disc N,M]          one AES-256 7z per disc, passwords in passwords.env (0600)
+  ba par2 [--disc N,M]             add 10 % recovery data to each archive
+  ba par2 verify|repair <file.7z> | --dir <mounted disc>
+  ba archive N                     check the disc is blank and big enough, burn disc N, verify, log it
+  ba label [--disc N] --font F.ttf [--date D] [--source S] [--dpi 600]
+                                   ring-shaped print label per disc (labels/label_NN.png)
+  ba print N... [--printer ipp://host/ipp/print] [--ring 22-116]
+                                   mask to the printable ring and preview; with --printer, print over IPP
+  ba prune N [--yes]               after a verified burn: list, then delete the originals of disc N
+  ba doctor                        which external tools are missing
+
+Options: --dev /dev/sr0 (or BA_DEV), --speed 4 (multiplier, default 4), --notify CMD (runs CMD \"message\")
 File system: ISO 9660 level 3 + Rock Ridge + Joliet (files over 4 GiB work).
 Use a file as the drive for testing: --dev stdio:/path/test.iso";
 
@@ -30,7 +55,27 @@ struct Opts {
     label: Option<String>,
     out: Option<PathBuf>,
     args: Vec<String>,
+    /// `--key value` options of the archive commands.
+    kv: BTreeMap<String, String>,
+    flags: BTreeSet<String>,
 }
+
+const VALUED: &[&str] = &[
+    "--work",
+    "--root",
+    "--cap",
+    "--exclude-file",
+    "--disc",
+    "--dir",
+    "--font",
+    "--date",
+    "--source",
+    "--dpi",
+    "--printer",
+    "--ring",
+    "--notify",
+];
+const FLAGS: &[&str] = &["--append", "--yes"];
 
 fn parse(mut raw: impl Iterator<Item = String>) -> Result<Opts, String> {
     let mut o = Opts {
@@ -39,6 +84,8 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Opts, String> {
         label: None,
         out: None,
         args: vec![],
+        kv: BTreeMap::new(),
+        flags: BTreeSet::new(),
     };
     while let Some(a) = raw.next() {
         let mut val = || raw.next().ok_or(format!("{a} needs a value"));
@@ -47,10 +94,52 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--speed" => o.speed = val()?,
             "--label" => o.label = Some(val()?),
             "-o" => o.out = Some(val()?.into()),
+            k if VALUED.contains(&k) => {
+                let v = val()?;
+                o.kv.insert(k.to_string(), v);
+            }
+            f if FLAGS.contains(&f) => {
+                o.flags.insert(f.to_string());
+            }
+            f if f.starts_with("--") => return Err(format!("unknown option {f}")),
             _ => o.args.push(a),
         }
     }
     Ok(o)
+}
+
+impl Opts {
+    fn work(&self) -> Work {
+        // absolute, because 7z runs from the archive root
+        let dir = Path::new(self.kv.get("--work").map_or("ba-work", String::as_str));
+        Work::new(&std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf()))
+    }
+    fn discs(&self) -> Result<Option<Vec<u32>>, String> {
+        self.kv
+            .get("--disc")
+            .map(|s| {
+                s.split(',')
+                    .map(|n| {
+                        n.trim()
+                            .parse()
+                            .map_err(|_| format!("bad disc number: {n}"))
+                    })
+                    .collect()
+            })
+            .transpose()
+    }
+    fn notify(&self, msg: &str) {
+        eprintln!("{msg}");
+        if let Some(cmd) = self.kv.get("--notify") {
+            // the message is passed as $1, never spliced into the shell text
+            let _ = Command::new("sh")
+                .arg("-c")
+                .arg(format!("{cmd} \"$1\""))
+                .arg("ba")
+                .arg(msg)
+                .status();
+        }
+    }
 }
 
 fn xorriso(args: &[String]) -> Result<(), String> {
@@ -328,7 +417,285 @@ fn run(cmd: &str, o: &Opts) -> Result<(), String> {
             ])
         }
         "erase" => xorriso(&[s("-outdev"), s(dev), s("-blank"), s("as_needed")]),
+        "pack" => cmd_pack(o),
+        "encrypt" => {
+            let w = o.work();
+            encrypt::encrypt(&w, &w.load()?, o.discs()?.as_deref())
+        }
+        "par2" => cmd_par2(o),
+        "archive" => cmd_archive(o),
+        "label" => cmd_label(o),
+        "print" => cmd_print(o),
+        "prune" => {
+            let [n] = o.args.as_slice() else {
+                return Err("usage: ba prune N [--yes]".into());
+            };
+            let n = n.parse().map_err(|_| format!("bad disc number: {n}"))?;
+            let w = o.work();
+            prune::prune(&w, &w.load()?, n, o.flags.contains("--yes"))
+        }
+        "doctor" => {
+            let missing: Vec<&str> = ["xorriso", "7z", "par2", "ipptool"]
+                .into_iter()
+                .filter(|t| !par2::which(t))
+                .collect();
+            if missing.is_empty() {
+                println!("all tools found: xorriso, 7z, par2, ipptool");
+            } else {
+                println!(
+                    "missing: {} (ipptool is only needed for printing)",
+                    missing.join(", ")
+                );
+            }
+            Ok(())
+        }
         _ => Err(format!("unknown command {cmd}\n\n{HELP}")),
+    }
+}
+
+fn cmd_pack(o: &Opts) -> Result<(), String> {
+    if o.args.is_empty() {
+        return Err(
+            "usage: ba pack <folder>... --root R [--cap 20G] [--exclude-file F] [--append]".into(),
+        );
+    }
+    let root =
+        o.kv.get("--root")
+            .ok_or("--root is required: the folder the archive paths are relative to")?;
+    let cap = pack::parse_size(o.kv.get("--cap").map_or("20G", String::as_str))?;
+    let exclude: Vec<String> = match o.kv.get("--exclude-file") {
+        Some(f) => std::fs::read_to_string(f)
+            .map_err(|e| format!("{f}: {e}"))?
+            .lines()
+            .map(|l| l.trim().trim_matches('/').to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect(),
+        None => vec![],
+    };
+    let w = o.work();
+    let existing = if w.manifest().exists() {
+        if !o.flags.contains("--append") {
+            return Err(format!(
+                "{} exists; pass --append to add discs after it, or use another --work",
+                w.manifest().display()
+            ));
+        }
+        Some(w.load()?)
+    } else {
+        None
+    };
+    let before = existing.as_ref().map_or(0, |m| m.discs.len());
+    let m = pack::plan(Path::new(root), &o.args, cap, exclude, existing)?;
+    w.save(&m)?;
+    for d in &m.discs[before..] {
+        println!(
+            "disc {:02}: {:.2} GiB, {} items",
+            d.disc,
+            manifest::gib(d.bytes),
+            d.items.len()
+        );
+    }
+    println!("manifest: {}", w.manifest_md().display());
+    Ok(())
+}
+
+fn cmd_par2(o: &Opts) -> Result<(), String> {
+    match o.args.first().map(String::as_str) {
+        Some(op @ ("verify" | "repair")) => {
+            let files: Vec<PathBuf> = match (o.kv.get("--dir"), o.args.get(1)) {
+                (Some(dir), _) => std::fs::read_dir(dir)
+                    .map_err(|e| format!("{dir}: {e}"))?
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "7z"))
+                    .collect(),
+                (None, Some(f)) => vec![PathBuf::from(f)],
+                (None, None) => {
+                    return Err(format!(
+                        "usage: ba par2 {op} <file.7z> | --dir <mounted disc>"
+                    ));
+                }
+            };
+            if files.is_empty() {
+                return Err("no .7z archive found".into());
+            }
+            let mut bad = 0;
+            for f in files {
+                let idx = PathBuf::from(format!("{}.par2", f.display()));
+                if op == "repair" {
+                    par2::repair(&idx)?;
+                    println!("{}: repaired", f.display());
+                } else if par2::verify(&idx)? {
+                    println!("{}: OK", f.display());
+                } else {
+                    println!(
+                        "{}: DAMAGED (repair a copy with `ba par2 repair`)",
+                        f.display()
+                    );
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                Err(format!("{bad} archive(s) damaged"))
+            } else {
+                Ok(())
+            }
+        }
+        Some(other) => Err(format!("unknown par2 action {other}")),
+        None => {
+            let w = o.work();
+            let m = w.load()?;
+            for d in w.select(&m, o.discs()?.as_deref())? {
+                let a = w.archive(d.disc);
+                if !a.exists() {
+                    return Err(format!("{} missing; run `ba encrypt` first", a.display()));
+                }
+                if Path::new(&format!("{}.par2", a.display())).exists() {
+                    println!("disc {:02}: par2 already there", d.disc);
+                    continue;
+                }
+                eprintln!(
+                    "disc {:02}: creating {} % recovery data",
+                    d.disc,
+                    par2::REDUNDANCY
+                );
+                let idx = par2::create(&a)?;
+                if !par2::verify(&idx)? {
+                    return Err(format!("disc {:02}: fresh par2 does not verify", d.disc));
+                }
+                println!("disc {:02}: par2 ok", d.disc);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_archive(o: &Opts) -> Result<(), String> {
+    let [n] = o.args.as_slice() else {
+        return Err("usage: ba archive N".into());
+    };
+    let n: u32 = n.parse().map_err(|_| format!("bad disc number: {n}"))?;
+    let w = o.work();
+    let archive = w.archive(n);
+    let par2s = par2::files_of(&archive);
+    if std::fs::metadata(&archive).map_or(true, |m| m.len() == 0) {
+        return Err(format!(
+            "{} missing or empty; run `ba encrypt --disc {n}`",
+            archive.display()
+        ));
+    }
+    if par2s.is_empty() {
+        return Err(format!(
+            "no par2 files for disc {n}; run `ba par2 --disc {n}`"
+        ));
+    }
+    // an empty par2 volume means par2 is still running or was killed
+    if let Some(p) = par2s
+        .iter()
+        .find(|p| std::fs::metadata(p).map_or(true, |m| m.len() == 0))
+    {
+        return Err(format!("{} is empty (par2 still running?)", p.display()));
+    }
+    let mut files = vec![archive.display().to_string()];
+    files.extend(par2s.iter().map(|p| p.display().to_string()));
+    let payload: u64 = files
+        .iter()
+        .map(|f| std::fs::metadata(f).map_or(0, |m| m.len()))
+        .sum();
+    let m = media::query(&o.dev)?;
+    media::check(&m, payload)?;
+    eprintln!(
+        "disc {n:02}: {:.2} GiB onto a blank medium with {:.2} GiB free",
+        manifest::gib(payload),
+        manifest::gib(m.space)
+    );
+    let burn = Opts {
+        dev: o.dev.clone(),
+        speed: o.speed.clone(),
+        label: Some(format!("ARCHIVE_{n:02}")),
+        out: None,
+        args: files,
+        kv: BTreeMap::new(),
+        flags: BTreeSet::new(),
+    };
+    match burn_data(&burn, &o.dev) {
+        Ok(()) => {
+            prune::record_burn(&w, n)?;
+            o.notify(&format!("disc {n:02} burned and verified"));
+            Ok(())
+        }
+        Err(e) => {
+            o.notify(&format!("disc {n:02} FAILED: {e}"));
+            Err(e)
+        }
+    }
+}
+
+fn cmd_label(o: &Opts) -> Result<(), String> {
+    let font_path =
+        o.kv.get("--font")
+            .ok_or("--font F.ttf is required (any TrueType font, a condensed one fits best)")?;
+    let font = label::load_font(Path::new(font_path))?;
+    let dpi: f64 = o.kv.get("--dpi").map_or(Ok(print::DPI), |d| {
+        d.parse().map_err(|_| format!("bad dpi: {d}"))
+    })?;
+    let w = o.work();
+    let m = w.load()?;
+    let last = m.discs.iter().map(|d| d.disc).max().unwrap_or(0);
+    std::fs::create_dir_all(w.labels()).map_err(|e| e.to_string())?;
+    for d in w.select(&m, o.discs()?.as_deref())? {
+        let l = label::Label {
+            disc: d,
+            last,
+            date: o.kv.get("--date").cloned().unwrap_or_else(prune::today),
+            source: o.kv.get("--source").cloned(),
+        };
+        let img = label::render(&l, &font, dpi);
+        let out = w.label(d.disc);
+        img.save(&out)
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        println!("{}", out.display());
+    }
+    Ok(())
+}
+
+fn cmd_print(o: &Opts) -> Result<(), String> {
+    if o.args.is_empty() {
+        return Err("usage: ba print N... [--printer ipp://host/ipp/print]".into());
+    }
+    let ring = match o.kv.get("--ring") {
+        Some(r) => {
+            let (a, b) = r
+                .split_once('-')
+                .ok_or("--ring wants INNER-OUTER in mm, e.g. 22-116")?;
+            print::Ring {
+                inner_mm: a.parse().map_err(|_| "bad --ring")?,
+                outer_mm: b.parse().map_err(|_| "bad --ring")?,
+            }
+        }
+        None => print::Ring {
+            inner_mm: 22.0,
+            outer_mm: 116.0,
+        },
+    };
+    let w = o.work();
+    let mut jobs = Vec::new();
+    for n in &o.args {
+        let n: u32 = n.parse().map_err(|_| format!("bad disc number: {n}"))?;
+        let png = w.label(n);
+        let p = print::prepare(&png, &w.preview(), &ring)?;
+        println!(
+            "disc {n:02}: {} ink pixels outside {}-{} mm; preview {}",
+            p.cut,
+            ring.inner_mm,
+            ring.outer_mm,
+            p.preview.display()
+        );
+        jobs.push((format!("label_{n:02}"), p.jpeg));
+    }
+    match o.kv.get("--printer") {
+        Some(uri) => print::print(&jobs, uri, &w.preview()),
+        None => Ok(()),
     }
 }
 
@@ -360,6 +727,8 @@ mod tests {
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("important.txt"), "keep me").unwrap();
         let o = |target: String| Opts {
+            kv: Default::default(),
+            flags: Default::default(),
             dev: "/dev/null".into(),
             speed: "4".into(),
             label: None,

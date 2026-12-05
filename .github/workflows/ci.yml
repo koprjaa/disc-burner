@@ -1,6 +1,6 @@
 # Project: disc-burner
 # File: .github/workflows/ci.yml
-# Description: Check formatting, linting, and tests on Linux.
+# Description: Check formatting, linting, and tests on Linux, with 7z, par2 and a font for the tool-backed tests.
 # Author: Jan Alexandr Kopřiva
 # License: AGPL-3.0-or-later
 name: CI
@@ -19,6 +19,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Tools
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full par2 fonts-dejavu-core xorriso
       - name: Format
         run: cargo fmt --check
       - name: Clippy
