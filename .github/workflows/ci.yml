@@ -1,4 +1,4 @@
-# Project: disc-burn
+# Project: disc-burner
 # File: .github/workflows/ci.yml
 # Description: Check formatting, linting, and tests on Linux.
 # Author: Jan Alexandr Kopřiva

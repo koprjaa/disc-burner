@@ -1,4 +1,4 @@
-// Project: disc-burn
+// Project: disc-burner
 // File: src/main.rs
 // Description: Burns BD-R/DVD discs on Linux with xorriso and verifies every burn by reading it back.
 // Author: Jan Alexandr Kopřiva

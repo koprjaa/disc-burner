@@ -1,8 +1,8 @@
-# disc-burn
+# disc-burner
 
 Burns BD-R and DVD discs on Linux and verifies every burn.
 
-[![CI](https://github.com/koprjaa/disc-burn/actions/workflows/ci.yml/badge.svg)](https://github.com/koprjaa/disc-burn/actions/workflows/ci.yml)
+[![CI](https://github.com/koprjaa/disc-burner/actions/workflows/ci.yml/badge.svg)](https://github.com/koprjaa/disc-burner/actions/workflows/ci.yml)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
 
 ## What it does

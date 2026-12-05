@@ -1,9 +1,9 @@
 [package]
-name = "disc-burn"
+name = "disc-burner"
 authors = ["Jan Alexandr Kopřiva"]
 license = "AGPL-3.0-or-later"
 description = "Burns BD-R and DVD discs on Linux and verifies every burn."
-repository = "https://github.com/koprjaa/disc-burn"
+repository = "https://github.com/koprjaa/disc-burner"
 version = "0.1.0"
 edition = "2024"
 
