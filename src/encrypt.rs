@@ -75,7 +75,7 @@ fn ensure_passwords(work: &Work, discs: &[&Disc]) -> Result<BTreeMap<u32, String
 }
 
 /// Runs 7z with the password on stdin (never on the command line, where `ps` would show it).
-fn sevenzip(args: &[String], cwd: &Path, stdin: &str) -> Result<String, String> {
+pub(crate) fn sevenzip(args: &[String], cwd: &Path, stdin: &str) -> Result<String, String> {
     let mut child = Command::new("7z")
         .args(args)
         .current_dir(cwd)

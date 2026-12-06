@@ -5,6 +5,7 @@
 // License: AGPL-3.0-or-later
 
 use crate::manifest::{Manifest, Work, gib};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -99,7 +100,32 @@ pub fn prune(work: &Work, m: &Manifest, n: u32, yes: bool) -> Result<(), String>
             return Err(format!("refusing to delete {}", p.display()));
         }
     }
+    // delete only what the archive really holds: 7z reads the exclude list as wildcards,
+    // and files may have been added or changed since `ba encrypt`
+    let mut doomed = Vec::new();
+    for p in &targets {
+        if fs::symlink_metadata(p).is_ok() {
+            doomed_files(p, &rel_of(&m.root, p), &m.exclude, &mut doomed)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
     let archive = work.archive(n);
+    if !doomed.is_empty() {
+        let have = archived(work, n, &m.root)?;
+        let lost: Vec<&str> = doomed
+            .iter()
+            .filter(|(r, b)| have.get(r) != Some(b))
+            .map(|(r, _)| r.as_str())
+            .collect();
+        if !lost.is_empty() {
+            return Err(format!(
+                "{} files are not in {} or differ in size, nothing deleted: {}",
+                lost.len(),
+                archive.display(),
+                lost[..lost.len().min(10)].join(", ")
+            ));
+        }
+    }
     targets.push(archive.clone());
     targets.extend(crate::par2::files_of(&archive));
 
@@ -178,13 +204,73 @@ fn rel_of(root: &Path, p: &Path) -> String {
         .unwrap_or_default()
 }
 
+fn excluded(r: &str, exclude: &[String]) -> bool {
+    exclude
+        .iter()
+        .any(|e| e == r || r.starts_with(&format!("{e}/")))
+}
+
+/// Every non-folder entry `remove_except` would delete, as (path relative to the root, size).
+fn doomed_files(
+    p: &Path,
+    rel: &str,
+    exclude: &[String],
+    out: &mut Vec<(String, u64)>,
+) -> std::io::Result<()> {
+    if excluded(rel, exclude) {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(p)?;
+    if !meta.is_dir() {
+        out.push((rel.to_string(), meta.len()));
+        return Ok(());
+    }
+    for e in fs::read_dir(p)? {
+        let e = e?;
+        let child = format!("{rel}/{}", e.file_name().to_string_lossy());
+        doomed_files(&e.path(), &child, exclude, out)?;
+    }
+    Ok(())
+}
+
+/// Path -> size of every entry in the archive of disc `n`, listed with its stored password.
+fn archived(work: &Work, n: u32, root: &Path) -> Result<BTreeMap<String, u64>, String> {
+    let archive = work.archive(n);
+    if !archive.exists() {
+        return Err(format!(
+            "{} is gone, cannot check what is archived; nothing deleted",
+            archive.display()
+        ));
+    }
+    let pw = crate::encrypt::read_passwords(&work.passwords())
+        .remove(&n)
+        .ok_or(format!(
+            "no password for disc {n:02} in {}",
+            work.passwords().display()
+        ))?;
+    let text = crate::encrypt::sevenzip(
+        &["l".into(), "-slt".into(), archive.display().to_string()],
+        root,
+        &format!("{pw}\n"),
+    )?;
+    // the entries follow the "----------" line; above it is the archive itself
+    let body = text.split_once("\n----------\n").map_or("", |(_, b)| b);
+    let mut have = BTreeMap::new();
+    let mut path = None;
+    for l in body.lines() {
+        if let Some(p) = l.strip_prefix("Path = ") {
+            path = Some(p.to_string());
+        } else if let (Some(size), Some(p)) = (l.strip_prefix("Size = "), path.as_ref()) {
+            have.insert(p.clone(), size.trim().parse().unwrap_or(u64::MAX));
+            path = None;
+        }
+    }
+    Ok(have)
+}
+
 /// Deletes a folder tree but keeps excluded paths: they were never archived, so they are on no disc.
 fn remove_except(p: &Path, rel: &str, exclude: &[String]) -> std::io::Result<()> {
-    let hit = |r: &str| {
-        exclude
-            .iter()
-            .any(|e| e == r || r.starts_with(&format!("{e}/")))
-    };
+    let hit = |r: &str| excluded(r, exclude);
     if hit(rel) {
         return Ok(());
     }
@@ -239,9 +325,11 @@ mod tests {
         fs::write(root.join("go/sub/f"), b"x").unwrap();
         fs::write(root.join("go/sub/private"), b"never archived").unwrap();
         fs::write(root.join("keep/f"), b"y").unwrap();
+        if !crate::par2::which("7z") {
+            eprintln!("7z not installed, skipping");
+            return;
+        }
         let w = Work::new(&t.path().join("work"));
-        fs::create_dir_all(w.enc()).unwrap();
-        fs::write(w.archive(1), b"7z").unwrap();
         let m = Manifest {
             root: root.clone(),
             exclude: vec!["go/sub/private".into()],
@@ -254,6 +342,7 @@ mod tests {
                 }],
             }],
         };
+        crate::encrypt::encrypt(&w, &m, None).unwrap();
         assert!(prune(&w, &m, 1, true).is_err(), "no ledger entry yet");
         record_burn(&w, 1).unwrap();
         prune(&w, &m, 1, false).unwrap();
@@ -270,6 +359,63 @@ mod tests {
         assert!(
             ledger.contains("| 01 | ARCHIVE_01 | 2") && ledger.contains("2 deleted, 0 missing")
         );
+    }
+
+    /// A real encrypted disc 1 of `root/b`, burned according to the ledger.
+    fn burned_disc(t: &Path, exclude: Vec<String>) -> Option<(Work, Manifest)> {
+        if !crate::par2::which("7z") {
+            eprintln!("7z not installed, skipping");
+            return None;
+        }
+        let w = Work::new(&t.join("work"));
+        let m = Manifest {
+            root: t.join("root"),
+            exclude,
+            discs: vec![Disc {
+                disc: 1,
+                bytes: 1,
+                items: vec![Item {
+                    rel: "b".into(),
+                    bytes: 1,
+                }],
+            }],
+        };
+        crate::encrypt::encrypt(&w, &m, None).unwrap();
+        record_burn(&w, 1).unwrap();
+        Some((w, m))
+    }
+
+    #[test]
+    fn keeps_files_that_7z_excluded_by_a_wildcard() {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().join("root/b");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("x.tmp"), b"never archived").unwrap();
+        fs::write(b.join("y"), b"archived").unwrap();
+        let Some((w, m)) = burned_disc(t.path(), vec!["b/*.tmp".into()]) else {
+            return;
+        };
+        let _ = prune(&w, &m, 1, true);
+        assert!(
+            b.join("x.tmp").exists(),
+            "7z left it out, so it is on no disc"
+        );
+    }
+
+    #[test]
+    fn keeps_files_added_after_the_archive_was_made() {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().join("root/b");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("y"), b"archived").unwrap();
+        let Some((w, m)) = burned_disc(t.path(), vec![]) else {
+            return;
+        };
+        fs::write(b.join("new"), b"added after encrypt").unwrap();
+        fs::write(b.join("y"), b"changed after encrypt").unwrap();
+        assert!(prune(&w, &m, 1, true).is_err());
+        assert!(b.join("new").exists());
+        assert_eq!(fs::read(b.join("y")).unwrap(), b"changed after encrypt");
     }
 
     #[test]
