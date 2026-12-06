@@ -63,6 +63,10 @@ fn ensure_passwords(work: &Work, discs: &[&Disc]) -> Result<BTreeMap<u32, String
         let mut f = opts
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        // mode() applies only on create; an existing file may have been left readable by others
+        #[cfg(unix)]
+        f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         f.write_all(new.as_bytes())
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -219,6 +223,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_readable_password_file_is_tightened_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let w = Work::new(t.path());
+        fs::create_dir_all(&w.dir).unwrap();
+        fs::write(w.passwords(), "").unwrap();
+        fs::set_permissions(w.passwords(), fs::Permissions::from_mode(0o644)).unwrap();
+        let d = Disc {
+            disc: 1,
+            bytes: 1,
+            items: vec![],
+        };
+        ensure_passwords(&w, &[&d]).unwrap();
+        let mode = fs::metadata(w.passwords()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
