@@ -118,6 +118,15 @@ pub fn encrypt(work: &Work, m: &Manifest, only: Option<&[u32]>) -> Result<(), St
     fs::write(&exclude, m.exclude.join("\n") + "\n").map_err(|e| e.to_string())?;
     for d in discs {
         let out = work.archive(d.disc);
+        // a new archive would no longer match its par2 files, or the disc already burned from it
+        if out.exists() {
+            println!(
+                "disc {:02}: {} already there (delete it to encrypt again)",
+                d.disc,
+                out.display()
+            );
+            continue;
+        }
         let part = out.with_extension("7z.part");
         let _ = fs::remove_file(&part);
         let list = enc.join(format!("disc_{:02}.list", d.disc));
@@ -222,6 +231,39 @@ mod tests {
                 "wrong\n"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn running_again_keeps_an_existing_archive_and_its_par2() {
+        if !crate::par2::which("7z") || !crate::par2::which("par2") {
+            eprintln!("7z or par2 not installed, skipping");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/f"), b"first").unwrap();
+        let w = Work::new(&t.path().join("work"));
+        let m = Manifest {
+            root: root.clone(),
+            exclude: vec![],
+            discs: vec![Disc {
+                disc: 1,
+                bytes: 5,
+                items: vec![crate::manifest::Item {
+                    rel: "a".into(),
+                    bytes: 5,
+                }],
+            }],
+        };
+        encrypt(&w, &m, None).unwrap();
+        let idx = crate::par2::create(&w.archive(1)).unwrap();
+        fs::write(root.join("a/f"), b"second").unwrap();
+        encrypt(&w, &m, None).unwrap();
+        assert!(
+            crate::par2::verify(&idx).unwrap(),
+            "par2 must still match the archive that will be burned"
         );
     }
 

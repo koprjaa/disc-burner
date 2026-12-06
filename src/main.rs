@@ -34,7 +34,7 @@ const HELP: &str = "ba: burn discs with xorriso and verify them
 Encrypted archive discs (state in --work, default ./ba-work):
   ba pack <folder>... --root R [--cap 20G] [--exclude-file F] [--append]
                                    split folders onto discs, write MANIFEST.json/.md
-  ba encrypt [--disc N,M]          one AES-256 7z per disc, passwords in passwords.env (0600)
+  ba encrypt [--disc N,M]          one AES-256 7z per disc (skips existing), passwords in passwords.env (0600)
   ba par2 [--disc N,M]             add 10 % recovery data to each archive
   ba par2 verify|repair <file.7z> | --dir <mounted disc>
   ba archive N                     check the disc is blank and big enough, burn disc N, verify, log it
