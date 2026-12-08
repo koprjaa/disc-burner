@@ -49,19 +49,40 @@ fn index(file: &Path) -> PathBuf {
 }
 
 /// Writes `<file>.par2` and its volume files next to `file`.
+/// par2 preallocates every output file at the start, so a killed run would leave a full-size
+/// set that `ba par2` skips and `ba archive` burns. It writes under `.partial.` names instead,
+/// renamed when done, the index last: `<file>.par2` exists only for a finished set.
 pub fn create(file: &Path) -> Result<PathBuf, String> {
     let idx = index(file);
     if idx.exists() {
         return Err(format!("{} already exists", idx.display()));
     }
+    let name = file
+        .file_name()
+        .ok_or(format!("{}: no file name", file.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let partial = dir.join(format!(".partial.{name}"));
+    // leftovers of an interrupted run; par2 refuses to overwrite them
+    for p in files_of(&partial) {
+        std::fs::remove_file(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
     let (ok, out) = par2(&[
         "c".into(),
         format!("-r{REDUNDANCY}"),
-        idx.display().to_string(),
+        index(&partial).display().to_string(),
         file.display().to_string(),
     ])?;
     if !ok {
         return Err(format!("par2 create failed: {}", tail(&out)));
+    }
+    let mut made = files_of(&partial);
+    made.sort_by_key(|p| *p == index(&partial)); // index last
+    for p in made {
+        let n = p.file_name().unwrap_or_default().to_string_lossy();
+        let to = dir.join(n.strip_prefix(".partial.").unwrap_or(&n));
+        std::fs::rename(&p, &to).map_err(|e| format!("{}: {e}", to.display()))?;
     }
     Ok(idx)
 }
@@ -113,6 +134,40 @@ fn tail(s: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn interrupted_create_leaves_no_par2_that_looks_finished() {
+        if !which("par2") || !which("pkill") {
+            eprintln!("par2 or pkill not installed, skipping");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let f = t.path().join("payload.bin");
+        fs::write(&f, vec![7u8; 300 * 1024 * 1024]).unwrap();
+        let g = f.clone();
+        let job = std::thread::spawn(move || create(&g));
+        // kill par2 as soon as it has started writing, like Ctrl-C or a crash would
+        let started = std::time::Instant::now();
+        while !fs::read_dir(t.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".par2"))
+        {
+            assert!(started.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-f", &t.path().display().to_string()])
+            .status();
+        assert!(
+            job.join().unwrap().is_err(),
+            "par2 finished before the kill"
+        );
+        assert!(
+            files_of(&f).is_empty(),
+            "a half-written par2 set must not pass for a finished one"
+        );
+    }
 
     #[test]
     fn detects_and_repairs_five_percent_damage() {
