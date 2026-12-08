@@ -110,13 +110,8 @@ pub(crate) fn sevenzip(args: &[String], cwd: &Path, stdin: &str) -> Result<Strin
 
 /// Archives every selected disc, then tests each archive with its password.
 pub fn encrypt(work: &Work, m: &Manifest, only: Option<&[u32]>) -> Result<(), String> {
-    let discs = work.select(m, only)?;
-    let enc = work.enc();
-    fs::create_dir_all(&enc).map_err(|e| format!("{}: {e}", enc.display()))?;
-    let pws = ensure_passwords(work, &discs)?;
-    let exclude = enc.join("exclude.txt");
-    fs::write(&exclude, m.exclude.join("\n") + "\n").map_err(|e| e.to_string())?;
-    for d in discs {
+    let mut discs = Vec::new();
+    for d in work.select(m, only)? {
         let out = work.archive(d.disc);
         // a new archive would no longer match its par2 files, or the disc already burned from it
         if out.exists() {
@@ -125,8 +120,25 @@ pub fn encrypt(work: &Work, m: &Manifest, only: Option<&[u32]>) -> Result<(), St
                 d.disc,
                 out.display()
             );
-            continue;
+        } else if crate::prune::burned(work, d.disc) {
+            // prune checks the originals against the archive on disk, so it must be the burned one
+            println!(
+                "disc {:02}: already burned according to {}, not encrypting again",
+                d.disc,
+                work.ledger().display()
+            );
+        } else {
+            discs.push(d);
         }
+    }
+    let enc = work.enc();
+    fs::create_dir_all(&enc).map_err(|e| format!("{}: {e}", enc.display()))?;
+    // only for archives made now: a new password for an existing one would not open it
+    let pws = ensure_passwords(work, &discs)?;
+    let exclude = enc.join("exclude.txt");
+    fs::write(&exclude, m.exclude.join("\n") + "\n").map_err(|e| e.to_string())?;
+    for d in discs {
+        let out = work.archive(d.disc);
         let part = out.with_extension("7z.part");
         let _ = fs::remove_file(&part);
         let list = enc.join(format!("disc_{:02}.list", d.disc));
@@ -265,6 +277,61 @@ mod tests {
             crate::par2::verify(&idx).unwrap(),
             "par2 must still match the archive that will be burned"
         );
+    }
+
+    fn one_disc(t: &Path) -> (Work, Manifest) {
+        let root = t.join("root");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a/f"), b"first").unwrap();
+        let m = Manifest {
+            root,
+            exclude: vec![],
+            discs: vec![Disc {
+                disc: 1,
+                bytes: 5,
+                items: vec![crate::manifest::Item {
+                    rel: "a".into(),
+                    bytes: 5,
+                }],
+            }],
+        };
+        (Work::new(&t.join("work")), m)
+    }
+
+    #[test]
+    fn no_new_password_for_an_archive_that_already_exists() {
+        if !crate::par2::which("7z") {
+            eprintln!("7z not installed, skipping");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (w, m) = one_disc(t.path());
+        encrypt(&w, &m, None).unwrap();
+        // the user moved the passwords to a password manager, as the tool tells them to
+        fs::remove_file(w.passwords()).unwrap();
+        encrypt(&w, &m, None).unwrap();
+        assert!(
+            !read_passwords(&w.passwords()).contains_key(&1),
+            "a fresh password would not open the existing disc_01.7z"
+        );
+    }
+
+    #[test]
+    fn a_burned_disc_is_not_encrypted_again() {
+        if !crate::par2::which("7z") {
+            eprintln!("7z not installed, skipping");
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let (w, m) = one_disc(t.path());
+        encrypt(&w, &m, None).unwrap();
+        crate::prune::record_burn(&w, 1).unwrap();
+        // archive deleted after the burn, a file added: a new archive would not match the disc,
+        // yet prune would trust it and delete the new file
+        fs::remove_file(w.archive(1)).unwrap();
+        fs::write(m.root.join("a/new"), b"only on disk").unwrap();
+        let _ = encrypt(&w, &m, None);
+        assert!(!w.archive(1).exists());
     }
 
     #[cfg(unix)]

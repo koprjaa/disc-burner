@@ -56,7 +56,7 @@ pub fn record_burn(work: &Work, n: u32) -> Result<(), String> {
     write_ledger(&path, r)
 }
 
-fn burned(work: &Work, n: u32) -> bool {
+pub(crate) fn burned(work: &Work, n: u32) -> bool {
     rows(&fs::read_to_string(work.ledger()).unwrap_or_default())
         .iter()
         .any(|l| l.starts_with(&format!("| {n:02} | ARCHIVE_{n:02} | 2")))
@@ -112,14 +112,20 @@ pub fn prune(work: &Work, m: &Manifest, n: u32, yes: bool) -> Result<(), String>
     let archive = work.archive(n);
     if !doomed.is_empty() {
         let have = archived(work, n, &m.root)?;
+        // same size is not enough: a file edited in place since `ba encrypt` keeps its size
         let lost: Vec<&str> = doomed
             .iter()
-            .filter(|(r, b)| have.get(r) != Some(b))
+            .filter(|(r, b)| match have.get(r) {
+                Some((size, _)) if size != b => true,
+                Some((_, Some(crc))) => crc32(&m.root.join(r)).ok() != Some(*crc),
+                Some((_, None)) => *b != 0, // 7z stores no CRC only for empty files
+                None => true,
+            })
             .map(|(r, _)| r.as_str())
             .collect();
         if !lost.is_empty() {
             return Err(format!(
-                "{} files are not in {} or differ in size, nothing deleted: {}",
+                "{} files are not in {} or differ from it, nothing deleted: {}",
                 lost.len(),
                 archive.display(),
                 lost[..lost.len().min(10)].join(", ")
@@ -233,8 +239,49 @@ fn doomed_files(
     Ok(())
 }
 
-/// Path -> size of every entry in the archive of disc `n`, listed with its stored password.
-fn archived(work: &Work, n: u32, root: &Path) -> Result<BTreeMap<String, u64>, String> {
+const CRC_TABLE: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+/// CRC-32 (IEEE) of a file, the checksum 7z stores for every file.
+fn crc32(p: &Path) -> std::io::Result<u32> {
+    use std::io::Read;
+    let mut f = fs::File::open(p)?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut c = !0u32;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(!c);
+        }
+        for &b in &buf[..n] {
+            c = CRC_TABLE[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8);
+        }
+    }
+}
+
+/// Path -> (size, CRC) of every entry in the archive of disc `n`, listed with its stored password.
+fn archived(
+    work: &Work,
+    n: u32,
+    root: &Path,
+) -> Result<BTreeMap<String, (u64, Option<u32>)>, String> {
     let archive = work.archive(n);
     if !archive.exists() {
         return Err(format!(
@@ -260,9 +307,13 @@ fn archived(work: &Work, n: u32, root: &Path) -> Result<BTreeMap<String, u64>, S
     for l in body.lines() {
         if let Some(p) = l.strip_prefix("Path = ") {
             path = Some(p.to_string());
-        } else if let (Some(size), Some(p)) = (l.strip_prefix("Size = "), path.as_ref()) {
-            have.insert(p.clone(), size.trim().parse().unwrap_or(u64::MAX));
-            path = None;
+            have.insert(p.to_string(), (u64::MAX, None));
+        } else if let Some(e) = path.as_ref().and_then(|p| have.get_mut(p)) {
+            if let Some(size) = l.strip_prefix("Size = ") {
+                e.0 = size.trim().parse().unwrap_or(u64::MAX);
+            } else if let Some(crc) = l.strip_prefix("CRC = ") {
+                e.1 = u32::from_str_radix(crc.trim(), 16).ok();
+            }
         }
     }
     Ok(have)
@@ -416,6 +467,20 @@ mod tests {
         assert!(prune(&w, &m, 1, true).is_err());
         assert!(b.join("new").exists());
         assert_eq!(fs::read(b.join("y")).unwrap(), b"changed after encrypt");
+    }
+
+    #[test]
+    fn keeps_files_changed_after_the_archive_was_made_at_the_same_size() {
+        let t = tempfile::tempdir().unwrap();
+        let b = t.path().join("root/b");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(b.join("y"), b"archived").unwrap();
+        let Some((w, m)) = burned_disc(t.path(), vec![]) else {
+            return;
+        };
+        fs::write(b.join("y"), b"ARCHIVED").unwrap();
+        assert!(prune(&w, &m, 1, true).is_err());
+        assert_eq!(fs::read(b.join("y")).unwrap(), b"ARCHIVED");
     }
 
     #[test]

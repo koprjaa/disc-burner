@@ -16,7 +16,7 @@ For long-term archives it also runs the whole pipeline around the burn:
 3. `par2` adds 10 % recovery data, so an archive with a few bad sectors can still be repaired.
 4. `archive` refuses a disc that is not blank or too small, burns the archive and its recovery files, verifies, and records the disc in a ledger.
 5. `label` draws a print label with a capacity ring by top-level folder, and `print` masks it to the printable ring and sends it to a disc printer over IPP.
-6. `prune` deletes the originals of a disc, but only after the ledger shows a verified burn. Files you excluded from the archive are kept.
+6. `prune` deletes the originals of a disc, but only after the ledger shows a verified burn, and only if every file is in the archive with the same size and CRC. Files you excluded from the archive are kept.
 
 | Label | Print preview |
 |---|---|
