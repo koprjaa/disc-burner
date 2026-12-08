@@ -65,6 +65,12 @@ pub fn units(p: &Path, rel: &str, cap: u64, exclude: &BTreeSet<String>) -> Vec<I
         .collect()
 }
 
+/// Whether `bytes` of archive plus its par2 pass the check of `ba archive` on a blank BD-R.
+fn fits_bdr(bytes: u64) -> bool {
+    let par2 = bytes / 100 * u64::from(crate::par2::REDUNDANCY) + (16 << 20); // + packet headers
+    crate::media::needed(bytes + par2) <= BDR_RAW
+}
+
 /// First-fit decreasing. Items larger than `cap` (single files) get a disc of their own
 /// as long as they fit a blank BD-R. Discs are numbered from `start`, fullest first.
 pub fn pack(items: Vec<Item>, cap: u64, start: u32) -> Result<Vec<Disc>, String> {
@@ -72,9 +78,9 @@ pub fn pack(items: Vec<Item>, cap: u64, start: u32) -> Result<Vec<Disc>, String>
     ordered.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.rel.cmp(&b.rel)));
     let mut discs: Vec<Disc> = Vec::new();
     for it in ordered {
-        if it.bytes > BDR_RAW {
+        if !fits_bdr(it.bytes) {
             return Err(format!(
-                "{} ({} bytes) does not fit on a BD-R",
+                "{} ({} bytes) does not fit on a BD-R with its par2",
                 it.rel, it.bytes
             ));
         }
@@ -134,6 +140,11 @@ pub fn plan(
     exclude: Vec<String>,
     existing: Option<Manifest>,
 ) -> Result<Manifest, String> {
+    if !fits_bdr(cap) {
+        return Err(format!(
+            "--cap {cap} bytes leaves no room for par2 on a BD-R; use at most 21G"
+        ));
+    }
     let root = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
     let ex: BTreeSet<String> = exclude.iter().cloned().collect();
     let mut items = Vec::new();
@@ -220,6 +231,17 @@ mod tests {
         assert_eq!(d.iter().map(|d| d.bytes).collect::<Vec<_>>(), [15, 3]);
         assert_eq!(d[0].disc, 7);
         assert!(pack(vec![it("huge", BDR_RAW + 1)], 10, 1).is_err());
+    }
+
+    #[test]
+    fn refuses_what_cannot_be_burned_with_its_par2() {
+        // the archive plus 10 % par2 must still fit a blank BD-R at `ba archive`
+        assert!(pack(vec![it("big", BDR_RAW - 1)], 10, 1).is_err());
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("a")).unwrap();
+        fs::write(t.path().join("a/f"), b"x").unwrap();
+        let src = t.path().join("a").to_string_lossy().into_owned();
+        assert!(plan(t.path(), &[src], BDR_RAW, vec![], None).is_err());
     }
 
     #[test]
